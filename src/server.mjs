@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
+import { decodeReferences } from '@aarivbuildz/htmlclean';
 import { createSecurityToolkit, SESSION_COOKIE } from './security.mjs';
 
 export class HttpError extends Error {
@@ -292,11 +293,208 @@ async function handleExportCsv(req, res, toolkit) {
   });
 }
 
+const ACTIVE_HTML_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'svg', 'math']);
+const URL_ACTIVE_ATTRIBUTES = new Set(['href', 'src', 'cite', 'poster', 'action', 'background', 'xlink:href']);
+const ACTIVE_DATA_MIME_TYPES = new Set(['text/html', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', 'application/xml']);
+const RAW_TEXT_ELEMENTS = new Set([
+  'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
+  'noframes', 'noscript', 'plaintext'
+]);
+const SELF_CLOSING_HINT = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
+  'meta', 'param', 'source', 'track', 'wbr'
+]);
+
+function htmlSpace(code) {
+  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+}
+
+function asciiAlpha(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function asciiLower(code) {
+  return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+function htmlNameChar(code) {
+  return asciiAlpha(code) || (code >= 48 && code <= 57) || code === 58 || code === 95 || code === 45 || code === 46;
+}
+
+function compactUrlForSchemeCheck(value) {
+  let output = '';
+  const attributeDecoded = decodeReferences(value);
+  const urlDecoded = decodeReferences(attributeDecoded);
+  for (const ch of urlDecoded) {
+    const code = ch.codePointAt(0);
+    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) continue;
+    output += ch;
+  }
+  return output.toLowerCase();
+}
+
+function isActiveCompactUrl(value) {
+  if (value.startsWith('javascript:') || value.startsWith('vbscript:')) return true;
+  if (!value.startsWith('data:')) return false;
+  const comma = value.indexOf(',');
+  if (comma === -1) return false;
+  const mimeType = value.slice(5, comma).split(';', 1)[0];
+  return ACTIVE_DATA_MIME_TYPES.has(mimeType);
+}
+
+function readAttributeValue(input, cursor) {
+  while (cursor < input.length && htmlSpace(input.charCodeAt(cursor))) cursor += 1;
+  if (input.charCodeAt(cursor) !== 61) return { value: null, cursor };
+  cursor += 1;
+  while (cursor < input.length && htmlSpace(input.charCodeAt(cursor))) cursor += 1;
+  const quote = input.charCodeAt(cursor);
+  if (quote === 34 || quote === 39) {
+    cursor += 1;
+    const end = input.indexOf(String.fromCharCode(quote), cursor);
+    if (end === -1) return { value: input.slice(cursor), cursor: input.length };
+    return { value: input.slice(cursor, end), cursor: end + 1 };
+  }
+  const start = cursor;
+  while (cursor < input.length && !htmlSpace(input.charCodeAt(cursor)) && input.charCodeAt(cursor) !== 62) {
+    if (input.charCodeAt(cursor) === 47 && input.charCodeAt(cursor + 1) === 62) break;
+    cursor += 1;
+  }
+  return { value: input.slice(start, cursor), cursor };
+}
+
+function inspectActiveAttributes(input, cursor) {
+  while (cursor < input.length) {
+    while (cursor < input.length && htmlSpace(input.charCodeAt(cursor))) cursor += 1;
+    if (cursor >= input.length) return { active: false, cursor, selfClosing: false, complete: false };
+    if (input.charCodeAt(cursor) === 62) return { active: false, cursor: cursor + 1, selfClosing: false, complete: true };
+    if (input.charCodeAt(cursor) === 47 && input.charCodeAt(cursor + 1) === 62) {
+      return { active: false, cursor: cursor + 2, selfClosing: true, complete: true };
+    }
+
+    const initial = input.charCodeAt(cursor);
+    if (initial === 34 || initial === 39 || initial === 61) {
+      cursor += 1;
+      continue;
+    }
+    if (!htmlNameChar(initial)) {
+      cursor += 1;
+      continue;
+    }
+
+    let name = '';
+    while (cursor < input.length) {
+      const code = input.charCodeAt(cursor);
+      if (!htmlNameChar(code)) break;
+      if (name.length < 96) name += String.fromCharCode(asciiLower(code));
+      cursor += 1;
+    }
+    if (name.length === 0) {
+      cursor += 1;
+      continue;
+    }
+    if (/^on[a-z0-9_-]+$/u.test(name)) return { active: true, cursor, selfClosing: false, complete: false };
+    const read = readAttributeValue(input, cursor);
+    cursor = read.cursor;
+    if (URL_ACTIVE_ATTRIBUTES.has(name) && read.value !== null && isActiveCompactUrl(compactUrlForSchemeCheck(read.value))) {
+      return { active: true, cursor, selfClosing: false, complete: false };
+    }
+  }
+  return { active: false, cursor, selfClosing: false, complete: false };
+}
+
+function indexOfEndTag(input, needle, from) {
+  const last = input.length - needle.length;
+  for (let start = from; start <= last; start += 1) {
+    if (asciiLower(input.charCodeAt(start)) !== needle.charCodeAt(0)) continue;
+    let offset = 1;
+    while (offset < needle.length && asciiLower(input.charCodeAt(start + offset)) === needle.charCodeAt(offset)) {
+      offset += 1;
+    }
+    if (offset === needle.length) return start;
+  }
+  return -1;
+}
+
+function pinnedLiteralTokenEnd(input, open) {
+  if (input.startsWith('<!--', open)) {
+    const close = input.indexOf('-->', open + 4);
+    return close === -1 ? input.length : close + 3;
+  }
+  if (input.startsWith('<![CDATA[', open)) {
+    const close = input.indexOf(']]>', open + 9);
+    return close === -1 ? input.length : close + 3;
+  }
+  if (input.slice(open, open + 9).toLowerCase() === '<!doctype') {
+    let close = -1;
+    let bracket = -1;
+    for (let scan = open; scan < input.length; scan += 1) {
+      const ch = input[scan];
+      if (ch === '[' && bracket === -1) bracket = scan;
+      else if (ch === ']' && bracket !== -1) bracket = -1;
+      else if (ch === '>' && bracket === -1) {
+        close = scan;
+        break;
+      }
+    }
+    return close === -1 ? input.length : close + 1;
+  }
+  if (input.startsWith('</', open)) {
+    const close = input.indexOf('>', open + 2);
+    return close === -1 ? input.length : close + 1;
+  }
+  if (input.startsWith('<?', open)) {
+    const close = input.indexOf('>', open + 2);
+    return close === -1 ? input.length : close + 1;
+  }
+  return -1;
+}
+
 function containsActiveHtml(input) {
-  const lower = input.toLowerCase();
-  return /<\s*(script|iframe|object|embed|svg|math)\b/.test(lower)
-    || /\son[a-z0-9_-]+\s*=/.test(lower)
-    || /(?:href|src|xlink:href)\s*=\s*['"]?\s*javascript:/.test(lower);
+  let index = 0;
+  let rawTextTag = null;
+  while (index < input.length) {
+    if (rawTextTag !== null) {
+      const endTag = `</${rawTextTag}`;
+      const found = indexOfEndTag(input, endTag, index);
+      if (found === -1) return false;
+      const closeIndex = input.indexOf('>', found);
+      if (closeIndex === -1) return false;
+      index = closeIndex + 1;
+      rawTextTag = null;
+      continue;
+    }
+
+    const open = input.indexOf('<', index);
+    if (open === -1) return false;
+    const literalEnd = pinnedLiteralTokenEnd(input, open);
+    if (literalEnd !== -1) {
+      index = literalEnd;
+      continue;
+    }
+
+    let cursor = open + 1;
+    const first = input.charCodeAt(cursor);
+    if (!asciiAlpha(first)) {
+      index = cursor;
+      continue;
+    }
+    let name = '';
+    while (cursor < input.length) {
+      const code = input.charCodeAt(cursor);
+      if (htmlSpace(code) || code === 47 || code === 62) break;
+      if (!htmlNameChar(code)) break;
+      if (name.length < 64) name += String.fromCharCode(asciiLower(code));
+      cursor += 1;
+    }
+    if (ACTIVE_HTML_TAGS.has(name)) return true;
+    const inspected = inspectActiveAttributes(input, cursor);
+    if (inspected.active) return true;
+    if (inspected.complete && !inspected.selfClosing && !SELF_CLOSING_HINT.has(name) && RAW_TEXT_ELEMENTS.has(name)) {
+      rawTextTag = name;
+    }
+    index = Math.max(open + 1, inspected.cursor);
+  }
+  return false;
 }
 
 async function handleRenderBio(req, res, toolkit) {

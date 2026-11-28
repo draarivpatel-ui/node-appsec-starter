@@ -561,6 +561,28 @@ export const tests = [
     }
   },
   {
+    name: 'htmlclean strict mode rejects entity encoded javascript URLs',
+    async run(context) {
+      const vectors = [
+        '<a href="&#x6a;avascript:alert(1)">x</a>',
+        '<a href="&#106;avascript:alert(1)">x</a>',
+        '<a href="java&#x09;script:alert(1)">x</a>',
+        '<a href="JaVa&#x53;cRiPt:alert(1)">x</a>'
+      ];
+      for (const html of vectors) {
+        const { response, body } = await postJson(context.baseUrl, '/api/render-bio', { html });
+        assert.equal(response.status, 400, html);
+        assert.equal(attackJson(body), 'ERR_HTMLCLEAN_ACTIVE_CONTENT', html);
+      }
+
+      const benignEncodedText = await postJson(context.baseUrl, '/api/render-bio', {
+        html: '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>'
+      });
+      assert.equal(benignEncodedText.response.status, 200);
+      assert.equal(benignEncodedText.body.ok, true);
+    }
+  },
+  {
     name: 'regex-shield accepts a bounded search pattern',
     async run(context) {
       const { response, body } = await postJson(context.baseUrl, '/api/check-regex', {
@@ -665,6 +687,67 @@ export const tests = [
       const wrongMethod = await fetchJson(context.baseUrl, '/api/json');
       assert.equal(wrongMethod.response.status, 405);
       assert.equal(attackJson(wrongMethod.body), 'ERR_METHOD_NOT_ALLOWED');
+    }
+  },
+  {
+    name: 'htmlclean strict mode rejects malformed less-than attribute boundaries',
+    async run(context) {
+      const vectors = [
+        '<a<href="javascript:alert(1)">x</a>',
+        '<a <href="javascript:alert(1)">x</a>'
+      ];
+      for (const html of vectors) {
+        const { response, body } = await postJson(context.baseUrl, '/api/render-bio', { html });
+        assert.equal(response.status, 400, html);
+        assert.equal(attackJson(body), 'ERR_HTMLCLEAN_ACTIVE_CONTENT', html);
+      }
+    }
+  },
+  {
+    name: 'htmlclean strict mode rejects round2 active URL parity cases',
+    async run(context) {
+      const vectors = [
+        '<a href="&amp;#x6a;avascript:alert(1)">x</a>',
+        '<a href="vbscript:msgbox(1)">x</a>',
+        '<a href="data:text/html,<script>alert(1)</script>">x</a>',
+        '<blockquote cite="javascript:alert(1)">x</blockquote>',
+        '<q cite="&amp;#x6a;avascript:alert(1)">x</q>',
+        '<<a href="javascript:alert(1)">x</a>',
+        '<<img src="x" onerror="alert(1)">'
+      ];
+      for (const html of vectors) {
+        const { response, body } = await postJson(context.baseUrl, '/api/render-bio', { html });
+        assert.equal(response.status, 400, html);
+        assert.equal(attackJson(body), 'ERR_HTMLCLEAN_ACTIVE_CONTENT', html);
+      }
+
+      const benignEncodedText = await postJson(context.baseUrl, '/api/render-bio', {
+        html: '<p>&lt;a href=&quot;javascript:alert(1)&quot;&gt;text&lt;/a&gt;</p>'
+      });
+      assert.equal(benignEncodedText.response.status, 200);
+      assert.equal(benignEncodedText.body.ok, true);
+
+      const inactiveData = await postJson(context.baseUrl, '/api/render-bio', {
+        html: '<a href="data:image/png;base64,xx">x</a>'
+      });
+      assert.equal(inactiveData.response.status, 200);
+      assert.equal(inactiveData.body.ok, true);
+    }
+  },
+  {
+    name: 'htmlclean strict mode rejects active markup after pinned literal token boundaries',
+    async run(context) {
+      const vectors = [
+        '<![CDATA[<x title="]]><a href="javascript:alert(1)">x</a>',
+        '<!doctype html <x title="><a href="javascript:alert(1)">x</a>',
+        '<?<x title="><a href="javascript:alert(1)">x</a>',
+        '<textarea><x title="</textarea><a href="javascript:alert(1)">x</a>'
+      ];
+      for (const html of vectors) {
+        const { response, body } = await postJson(context.baseUrl, '/api/render-bio', { html });
+        assert.equal(response.status, 400, html);
+        assert.equal(attackJson(body), 'ERR_HTMLCLEAN_ACTIVE_CONTENT', html);
+      }
     }
   }
 ];
